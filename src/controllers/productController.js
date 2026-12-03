@@ -1,0 +1,385 @@
+const { z } = require('zod');
+const Product = require('../models/Product');
+const Sale = require('../models/Sale');
+const { CATEGORIES, CATEGORY_KEYS } = require('../config/categories');
+const {
+  isCloudinaryConfigured,
+  uploadBufferToCloudinary,
+  deleteFromCloudinary,
+} = require('../config/cloudinary');
+
+const parseJsonField = (val, fallback) => {
+  if (val === undefined || val === null || val === '') return fallback;
+  if (typeof val !== 'string') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return fallback;
+  }
+};
+
+const getCategories = (_req, res) => {
+  res.json({
+    success: true,
+    categories: CATEGORIES,
+  });
+};
+
+const listProducts = async (req, res, next) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 12));
+    const category = (req.query.category || '').toString().trim();
+    const q = (req.query.q || '').toString().trim();
+    const sortBy = (req.query.sort || 'newest').toString();
+
+    const filter = {};
+    if (category && category !== 'all' && CATEGORY_KEYS.includes(category)) {
+      filter.category = category;
+    }
+    if (q) {
+      filter.$or = [
+        { name: { $regex: q, $options: 'i' } },
+        { description: { $regex: q, $options: 'i' } },
+        { supplierName: { $regex: q, $options: 'i' } },
+      ];
+    }
+
+    let sortObj = { createdAt: -1 };
+    if (sortBy === 'price_asc') sortObj = { price: 1 };
+    else if (sortBy === 'price_desc') sortObj = { price: -1 };
+    else if (sortBy === 'profit_desc') sortObj = { profitPercentage: -1 };
+
+    const [total, products, categoryCounts] = await Promise.all([
+      Product.countDocuments(filter),
+      Product.find(filter)
+        .sort(sortObj)
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Product.aggregate([{ $group: { _id: '$category', count: { $sum: 1 } } }]),
+    ]);
+
+    // Aggregate sales stats per product on this page
+    const productIds = products.map((p) => p._id);
+    const salesAgg = await Sale.aggregate([
+      {
+        $match: {
+          product: { $in: productIds },
+          status: { $ne: 'cancelled' },
+        },
+      },
+      {
+        $group: {
+          _id: { product: '$product', status: '$status' },
+          units: { $sum: '$quantity' },
+          revenue: { $sum: '$totalAmount' },
+          commission: { $sum: '$commissionAmount' },
+        },
+      },
+    ]);
+
+    const statsMap = {};
+    for (const row of salesAgg) {
+      const pid = row._id.product.toString();
+      if (!statsMap[pid]) {
+        statsMap[pid] = {
+          deliveredUnits: 0,
+          inDeliveryUnits: 0,
+          deliveredCommission: 0,
+          inDeliveryCommission: 0,
+        };
+      }
+      if (row._id.status === 'delivered') {
+        statsMap[pid].deliveredUnits += row.units;
+        statsMap[pid].deliveredCommission += row.commission;
+      } else if (row._id.status === 'in_delivery') {
+        statsMap[pid].inDeliveryUnits += row.units;
+        statsMap[pid].inDeliveryCommission += row.commission;
+      }
+    }
+
+    const enriched = products.map((p) => ({
+      ...p,
+      stats: statsMap[p._id.toString()] || {
+        deliveredUnits: 0,
+        inDeliveryUnits: 0,
+        deliveredCommission: 0,
+        inDeliveryCommission: 0,
+      },
+    }));
+
+    const countsByCategory = {};
+    for (const c of categoryCounts) {
+      countsByCategory[c._id] = c.count;
+    }
+
+    res.json({
+      success: true,
+      products: enriched,
+      countsByCategory,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const getProductById = async (req, res, next) => {
+  try {
+    const product = await Product.findById(req.params.id).populate('createdBy', 'username').lean();
+    if (!product) {
+      return res.status(404).json({ success: false, message: 'Product not found.' });
+    }
+
+    // Detailed sales breakdown by size, color, and status
+    const variantBreakdown = await Sale.aggregate([
+      { $match: { product: product._id, status: { $ne: 'cancelled' } } },
+      {
+        $group: {
+          _id: { size: '$size', color: '$color', status: '$status' },
+          quantity: { $sum: '$quantity' },
+          totalAmount: { $sum: '$totalAmount' },
+          commissionAmount: { $sum: '$commissionAmount' },
+        },
+      },
+      { $sort: { quantity: -1 } },
+    ]);
+
+    res.json({
+      success: true,
+      product,
+      variantBreakdown: variantBreakdown.map((v) => ({
+        size: v._id.size,
+        color: v._id.color,
+        status: v._id.status,
+        quantity: v.quantity,
+        totalAmount: v.totalAmount,
+        commissionAmount: v.commissionAmount,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const createProductSchema = z.object({
+  name: z.string().trim().min(1, 'Product name is required').max(160),
+  description: z.string().trim().max(2000).optional().default(''),
+  category: z.enum(CATEGORY_KEYS),
+  supplierName: z.string().trim().max(100).optional().default(''),
+  price: z.coerce.number().min(0, 'Price must be >= 0'),
+  profitPercentage: z.coerce.number().min(0).max(100),
+  stock: z.coerce.number().int().min(0).optional().default(0),
+  adSpend: z.coerce.number().min(0).optional().default(0),
+});
+
+const createProduct = async (req, res, next) => {
+  try {
+    const parsed = createProductSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        message: parsed.error.issues.map((i) => i.message).join(', '),
+      });
+    }
+
+    const sizes = parseJsonField(req.body.sizes, []);
+    const colors = parseJsonField(req.body.colors, []);
+    const mainImageIndex = Math.max(0, parseInt(req.body.mainImageIndex, 10) || 0);
+
+    const uploadedImages = [];
+    if (req.files && req.files.length > 0) {
+      if (!isCloudinaryConfigured()) {
+        return res.status(400).json({
+          success: false,
+          message:
+            'Cloudinary credentials are not configured in backend .env yet. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.',
+        });
+      }
+
+      const uploads = await Promise.all(
+        req.files.map((file) => uploadBufferToCloudinary(file.buffer, 'zinyatec/products'))
+      );
+      uploads.forEach((img, idx) => {
+        uploadedImages.push({
+          url: img.url,
+          publicId: img.publicId,
+          isMain: idx === mainImageIndex,
+        });
+      });
+    }
+
+    // Ensure at least one image is marked main if images exist
+    if (uploadedImages.length > 0 && !uploadedImages.some((i) => i.isMain)) {
+      uploadedImages[0].isMain = true;
+    }
+
+    const product = await Product.create({
+      ...parsed.data,
+      sizes: Array.isArray(sizes) ? sizes.filter(Boolean) : [],
+      colors: Array.isArray(colors)
+        ? colors
+            .filter((c) => c && c.name)
+            .map((c) => ({ name: String(c.name).trim(), hex: c.hex || '#71717A' }))
+        : [],
+      images: uploadedImages,
+      adSpendLogs:
+        parsed.data.adSpend > 0
+          ? [{ amount: parsed.data.adSpend, note: 'Initial ad spend', addedBy: req.user._id }]
+          : [],
+      createdBy: req.user._id,
+    });
+
+    res.status(201).json({
+      success: true,
+      product,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const updateProduct = async (req, res, next) => {
+  try {
+    const product = await Product.findById(req.params.id);
+    if (!product) {
+      return res.status(404).json({ success: false, message: 'Product not found.' });
+    }
+
+    const allowedFields = ['name', 'description', 'category', 'supplierName', 'price', 'profitPercentage', 'stock'];
+    for (const field of allowedFields) {
+      if (req.body[field] !== undefined) {
+        if (field === 'price' || field === 'profitPercentage' || field === 'stock') {
+          product[field] = Number(req.body[field]);
+        } else {
+          product[field] = req.body[field];
+        }
+      }
+    }
+
+    if (req.body.sizes !== undefined) {
+      const sizes = parseJsonField(req.body.sizes, []);
+      if (Array.isArray(sizes)) product.sizes = sizes.filter(Boolean);
+    }
+
+    if (req.body.colors !== undefined) {
+      const colors = parseJsonField(req.body.colors, []);
+      if (Array.isArray(colors)) {
+        product.colors = colors
+          .filter((c) => c && c.name)
+          .map((c) => ({ name: String(c.name).trim(), hex: c.hex || '#71717A' }));
+      }
+    }
+
+    // Handle removed images
+    const removedPublicIds = parseJsonField(req.body.removedPublicIds, []);
+    if (Array.isArray(removedPublicIds) && removedPublicIds.length > 0) {
+      await Promise.all(removedPublicIds.map((pid) => deleteFromCloudinary(pid)));
+      product.images = product.images.filter((img) => !removedPublicIds.includes(img.publicId));
+    }
+
+    // Handle newly uploaded images
+    if (req.files && req.files.length > 0) {
+      if (!isCloudinaryConfigured()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Cloudinary credentials are not configured in backend .env.',
+        });
+      }
+      const uploads = await Promise.all(
+        req.files.map((file) => uploadBufferToCloudinary(file.buffer, 'zinyatec/products'))
+      );
+      uploads.forEach((img) => {
+        product.images.push({
+          url: img.url,
+          publicId: img.publicId,
+          isMain: false,
+        });
+      });
+    }
+
+    // Update main image if mainImageIndex is provided
+    if (req.body.mainImageIndex !== undefined && product.images.length > 0) {
+      const idx = Math.max(0, Math.min(product.images.length - 1, parseInt(req.body.mainImageIndex, 10) || 0));
+      product.images.forEach((img, i) => {
+        img.isMain = i === idx;
+      });
+    } else if (product.images.length > 0 && !product.images.some((i) => i.isMain)) {
+      product.images[0].isMain = true;
+    }
+
+    await product.save();
+    res.json({ success: true, product });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const addAdSpendSchema = z.object({
+  amount: z.coerce.number().positive('Ad spend amount must be greater than 0'),
+  note: z.string().trim().max(240).optional().default(''),
+});
+
+const addAdSpend = async (req, res, next) => {
+  try {
+    const parsed = addAdSpendSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        message: parsed.error.issues.map((i) => i.message).join(', '),
+      });
+    }
+
+    const product = await Product.findById(req.params.id);
+    if (!product) {
+      return res.status(404).json({ success: false, message: 'Product not found.' });
+    }
+
+    product.adSpend = Number((product.adSpend + parsed.data.amount).toFixed(2));
+    product.adSpendLogs.push({
+      amount: parsed.data.amount,
+      note: parsed.data.note,
+      addedBy: req.user._id,
+      date: new Date(),
+    });
+
+    await product.save();
+    res.json({ success: true, product });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const deleteProduct = async (req, res, next) => {
+  try {
+    const product = await Product.findById(req.params.id);
+    if (!product) {
+      return res.status(404).json({ success: false, message: 'Product not found.' });
+    }
+
+    if (product.images && product.images.length > 0) {
+      await Promise.all(product.images.map((img) => deleteFromCloudinary(img.publicId)));
+    }
+
+    await Product.findByIdAndDelete(req.params.id);
+    res.json({ success: true, message: 'Product deleted.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+module.exports = {
+  getCategories,
+  listProducts,
+  getProductById,
+  createProduct,
+  updateProduct,
+  addAdSpend,
+  deleteProduct,
+};
