@@ -2,27 +2,24 @@ const { z } = require('zod');
 const Product = require('../models/Product');
 const Sale = require('../models/Sale');
 const { CATEGORY_KEYS } = require('../config/categories');
+const ecotrackService = require('../services/ecotrackService');
 
 const createSaleSchema = z.object({
   productId: z.string().min(1, 'Product ID is required'),
   size: z.string().trim().min(1, 'Size is required'),
   color: z.string().trim().min(1, 'Color is required'),
   quantity: z.coerce.number().int().min(1).max(1000).default(1),
-  customerInfo: z
-    .object({
-      name: z.string().trim().max(120).optional().default(''),
-      phone: z.string().trim().max(40).optional().default(''),
-      wilaya: z.string().trim().max(80).optional().default(''),
-      address: z.string().trim().max(240).optional().default(''),
-    })
-    .optional()
-    .default({}),
+  customerInfo: z.object({
+    name: z.string().trim().min(2, 'Customer name is required').max(120),
+    phone: z.string().trim().min(8, 'Valid phone number is required').max(40),
+    wilayaId: z.coerce.number().int().min(1, 'Wilaya is required').max(100),
+    wilaya: z.string().trim().min(1, 'Wilaya name is required').max(80),
+    commune: z.string().trim().min(1, 'Commune is required').max(100),
+    address: z.string().trim().min(3, 'Address is required').max(240),
+    stopDesk: z.boolean().optional().default(false),
+  }),
 });
 
-/**
- * Creates a new sale in 'in_delivery' state (EcoTrack-ready).
- * Commission is calculated and stored, but only counts toward realized profit once status === 'delivered'.
- */
 const createSale = async (req, res, next) => {
   try {
     const parsed = createSaleSchema.safeParse(req.body);
@@ -50,13 +47,31 @@ const createSale = async (req, res, next) => {
     const totalAmount = Number((unitPrice * quantity).toFixed(2));
     const commissionAmount = Number(((totalAmount * product.profitPercentage) / 100).toFixed(2));
 
-    // Decrement stock if tracked
+    let ecotrackTrackingId = null;
+    let ecotrackStatus = null;
+
+    if (ecotrackService.isEcotrackConfigured()) {
+      const dispatch = await ecotrackService.createOrder({
+        reference: `ZIN-${Date.now()}`,
+        nomClient: customerInfo.name,
+        telephone: customerInfo.phone,
+        adresse: customerInfo.address,
+        commune: customerInfo.commune,
+        codeWilaya: customerInfo.wilayaId,
+        montant: totalAmount,
+        produit: `${product.name} (${size} / ${color})`,
+        quantite: quantity,
+        stopDesk: customerInfo.stopDesk ? 1 : 0,
+      });
+      ecotrackTrackingId = dispatch.tracking;
+      ecotrackStatus = 'created';
+    }
+
     if (product.stock >= quantity) {
       product.stock -= quantity;
       await product.save();
     }
 
-    // Future EcoTrack API dispatch hook goes here
     const sale = await Sale.create({
       product: product._id,
       productName: product.name,
@@ -70,6 +85,8 @@ const createSale = async (req, res, next) => {
       commissionAmount,
       status: 'in_delivery',
       customerInfo,
+      ecotrackTrackingId,
+      ecotrackStatus,
       soldBy: req.user._id,
     });
 
@@ -224,9 +241,12 @@ const updateSaleStatus = async (req, res, next) => {
       return res.json({ success: true, sale });
     }
 
-    // Restore stock if cancelling a non-cancelled order
     if (nextStatus === 'cancelled' && prevStatus !== 'cancelled') {
       await Product.findByIdAndUpdate(sale.product, { $inc: { stock: sale.quantity } });
+      if (sale.ecotrackTrackingId) {
+        await ecotrackService.deleteOrder(sale.ecotrackTrackingId);
+        sale.ecotrackStatus = 'cancelled';
+      }
     } else if (prevStatus === 'cancelled' && nextStatus !== 'cancelled') {
       await Product.findByIdAndUpdate(sale.product, { $inc: { stock: -sale.quantity } });
     }
@@ -241,9 +261,36 @@ const updateSaleStatus = async (req, res, next) => {
   }
 };
 
+const listEcotrackWilayas = async (_req, res, next) => {
+  try {
+    if (!ecotrackService.isEcotrackConfigured()) {
+      return res.json({ success: true, wilayas: [] });
+    }
+    const wilayas = await ecotrackService.getWilayas();
+    res.json({ success: true, wilayas });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const listEcotrackCommunes = async (req, res, next) => {
+  try {
+    const wilayaId = Number(req.query.wilayaId);
+    if (!Number.isInteger(wilayaId) || wilayaId < 1 || !ecotrackService.isEcotrackConfigured()) {
+      return res.json({ success: true, communes: [] });
+    }
+    const communes = await ecotrackService.getCommunes(wilayaId);
+    res.json({ success: true, communes });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   createSale,
   listSales,
   getProductSalesBreakdown,
   updateSaleStatus,
+  listEcotrackWilayas,
+  listEcotrackCommunes,
 };

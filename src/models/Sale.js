@@ -56,9 +56,6 @@ const saleSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
-    // EcoTrack-ready delivery lifecycle:
-    // Money is NOT counted as realized until status === 'delivered'.
-    // While 'in_delivery', money is tracked in pending / in-delivery totals.
     status: {
       type: String,
       enum: ['in_delivery', 'delivered', 'cancelled'],
@@ -68,8 +65,11 @@ const saleSchema = new mongoose.Schema(
     customerInfo: {
       name: { type: String, trim: true, default: '' },
       phone: { type: String, trim: true, default: '' },
+      wilayaId: { type: Number, default: null },
       wilaya: { type: String, trim: true, default: '' },
+      commune: { type: String, trim: true, default: '' },
       address: { type: String, trim: true, default: '' },
+      stopDesk: { type: Boolean, default: false },
     },
     ecotrackTrackingId: {
       type: String,
