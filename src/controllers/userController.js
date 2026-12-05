@@ -17,6 +17,8 @@ const listUsers = async (req, res, next) => {
         username: u.username,
         isAdmin: Boolean(u.isAdmin),
         isModerator: Boolean(u.isModerator),
+        isSupplier: Boolean(u.isSupplier),
+        supplierInfo: u.supplierInfo || { name: '', phone: '', address: '', notes: '' },
         lastLoginAt: u.lastLoginAt,
         createdAt: u.createdAt,
       })),
@@ -29,6 +31,7 @@ const listUsers = async (req, res, next) => {
 const roleUpdateSchema = z.object({
   isAdmin: z.boolean().optional(),
   isModerator: z.boolean().optional(),
+  isSupplier: z.boolean().optional(),
 });
 
 const updateUserRole = async (req, res, next) => {
@@ -65,6 +68,9 @@ const updateUserRole = async (req, res, next) => {
     }
     if (typeof parsed.data.isModerator === 'boolean') {
       targetUser.isModerator = parsed.data.isModerator;
+    }
+    if (typeof parsed.data.isSupplier === 'boolean') {
+      targetUser.isSupplier = parsed.data.isSupplier;
     }
 
     await targetUser.save();

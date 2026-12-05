@@ -1,12 +1,16 @@
 const { z } = require('zod');
+const mongoose = require('mongoose');
 const Product = require('../models/Product');
 const Sale = require('../models/Sale');
+const User = require('../models/User');
 const { CATEGORIES, CATEGORY_KEYS } = require('../config/categories');
 const {
   isCloudinaryConfigured,
   uploadBufferToCloudinary,
   deleteFromCloudinary,
 } = require('../config/cloudinary');
+
+const isSupplierOnly = (user) => Boolean(user && user.isSupplier && !user.isAdmin && !user.isModerator);
 
 const parseJsonField = (val, fallback) => {
   if (val === undefined || val === null || val === '') return fallback;
@@ -27,13 +31,21 @@ const getCategories = (_req, res) => {
 
 const listProducts = async (req, res, next) => {
   try {
+    const supplierOnly = isSupplierOnly(req.user);
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 12));
     const category = (req.query.category || '').toString().trim();
+    const supplierId = (req.query.supplierId || '').toString().trim();
     const q = (req.query.q || '').toString().trim();
     const sortBy = (req.query.sort || 'newest').toString();
 
     const filter = {};
+    if (supplierOnly) {
+      filter.supplier = req.user._id;
+    } else if (supplierId && mongoose.Types.ObjectId.isValid(supplierId)) {
+      filter.supplier = new mongoose.Types.ObjectId(supplierId);
+    }
+
     if (category && category !== 'all' && CATEGORY_KEYS.includes(category)) {
       filter.category = category;
     }
@@ -48,19 +60,21 @@ const listProducts = async (req, res, next) => {
     let sortObj = { createdAt: -1 };
     if (sortBy === 'price_asc') sortObj = { price: 1 };
     else if (sortBy === 'price_desc') sortObj = { price: -1 };
-    else if (sortBy === 'profit_desc') sortObj = { profitPercentage: -1 };
+    else if (sortBy === 'profit_desc' && !supplierOnly) sortObj = { profitPercentage: -1 };
+
+    const categoryMatch = supplierOnly ? [{ $match: { supplier: req.user._id } }] : [];
+
+    let productQuery = Product.find(filter).sort(sortObj).skip((page - 1) * limit).limit(limit);
+    if (!supplierOnly) {
+      productQuery = productQuery.populate('supplier', 'username supplierInfo');
+    }
 
     const [total, products, categoryCounts] = await Promise.all([
       Product.countDocuments(filter),
-      Product.find(filter)
-        .sort(sortObj)
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      Product.aggregate([{ $group: { _id: '$category', count: { $sum: 1 } } }]),
+      productQuery.lean(),
+      Product.aggregate([...categoryMatch, { $group: { _id: '$category', count: { $sum: 1 } } }]),
     ]);
 
-    // Aggregate sales stats per product on this page
     const productIds = products.map((p) => p._id);
     const salesAgg = await Sale.aggregate([
       {
@@ -88,26 +102,43 @@ const listProducts = async (req, res, next) => {
           inDeliveryUnits: 0,
           deliveredCommission: 0,
           inDeliveryCommission: 0,
+          earned: 0,
         };
       }
       if (row._id.status === 'delivered') {
         statsMap[pid].deliveredUnits += row.units;
         statsMap[pid].deliveredCommission += row.commission;
+        statsMap[pid].earned = Number((statsMap[pid].earned + (row.revenue - row.commission)).toFixed(2));
       } else if (row._id.status === 'in_delivery') {
         statsMap[pid].inDeliveryUnits += row.units;
         statsMap[pid].inDeliveryCommission += row.commission;
       }
     }
 
-    const enriched = products.map((p) => ({
-      ...p,
-      stats: statsMap[p._id.toString()] || {
+    const enriched = products.map((p) => {
+      const st = statsMap[p._id.toString()] || {
         deliveredUnits: 0,
         inDeliveryUnits: 0,
         deliveredCommission: 0,
         inDeliveryCommission: 0,
-      },
-    }));
+        earned: 0,
+      };
+      if (supplierOnly) {
+        const { adSpend, adSpendLogs, profitPercentage, ...safeProduct } = p;
+        return {
+          ...safeProduct,
+          stats: {
+            deliveredUnits: st.deliveredUnits,
+            inDeliveryUnits: st.inDeliveryUnits,
+            earned: st.earned,
+          },
+        };
+      }
+      return {
+        ...p,
+        stats: st,
+      };
+    });
 
     const countsByCategory = {};
     for (const c of categoryCounts) {
@@ -132,12 +163,19 @@ const listProducts = async (req, res, next) => {
 
 const getProductById = async (req, res, next) => {
   try {
-    const product = await Product.findById(req.params.id).populate('createdBy', 'username').lean();
+    const supplierOnly = isSupplierOnly(req.user);
+    const product = await Product.findById(req.params.id)
+      .populate('createdBy', 'username')
+      .populate('supplier', 'username supplierInfo')
+      .lean();
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found.' });
     }
 
-    // Detailed sales breakdown by size, color, and status
+    if (supplierOnly && product.supplier?._id?.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ success: false, message: 'Access denied.' });
+    }
+
     const variantBreakdown = await Sale.aggregate([
       { $match: { product: product._id, status: { $ne: 'cancelled' } } },
       {
@@ -150,6 +188,21 @@ const getProductById = async (req, res, next) => {
       },
       { $sort: { quantity: -1 } },
     ]);
+
+    if (supplierOnly) {
+      const { adSpend, adSpendLogs, profitPercentage, ...safeProduct } = product;
+      return res.json({
+        success: true,
+        product: safeProduct,
+        variantBreakdown: variantBreakdown.map((v) => ({
+          size: v._id.size,
+          color: v._id.color,
+          status: v._id.status,
+          quantity: v.quantity,
+          earned: Number((v.totalAmount - v.commissionAmount).toFixed(2)),
+        })),
+      });
+    }
 
     res.json({
       success: true,
@@ -172,21 +225,38 @@ const createProductSchema = z.object({
   name: z.string().trim().min(1, 'Product name is required').max(160),
   description: z.string().trim().max(2000).optional().default(''),
   category: z.enum(CATEGORY_KEYS),
+  supplierId: z.string().trim().optional().default(''),
   supplierName: z.string().trim().max(100).optional().default(''),
   price: z.coerce.number().min(0, 'Price must be >= 0'),
-  profitPercentage: z.coerce.number().min(0).max(100),
+  profitPercentage: z.coerce.number().min(0).max(100).optional().default(0),
   stock: z.coerce.number().int().min(0).optional().default(0),
   adSpend: z.coerce.number().min(0).optional().default(0),
 });
 
 const createProduct = async (req, res, next) => {
   try {
+    const supplierOnly = isSupplierOnly(req.user);
     const parsed = createProductSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         success: false,
         message: parsed.error.issues.map((i) => i.message).join(', '),
       });
+    }
+
+    let supplierRef = null;
+    let supplierName = parsed.data.supplierName;
+    if (supplierOnly) {
+      supplierRef = req.user._id;
+      supplierName = req.user.supplierInfo?.name || req.user.username;
+    } else if (parsed.data.supplierId && mongoose.Types.ObjectId.isValid(parsed.data.supplierId)) {
+      const supUser = await User.findOne({ _id: parsed.data.supplierId, isSupplier: true }).lean();
+      if (supUser) {
+        supplierRef = supUser._id;
+        if (!supplierName) {
+          supplierName = supUser.supplierInfo?.name || supUser.username;
+        }
+      }
     }
 
     const sizes = parseJsonField(req.body.sizes, []);
@@ -215,13 +285,23 @@ const createProduct = async (req, res, next) => {
       });
     }
 
-    // Ensure at least one image is marked main if images exist
     if (uploadedImages.length > 0 && !uploadedImages.some((i) => i.isMain)) {
       uploadedImages[0].isMain = true;
     }
 
+    const adSpendVal = supplierOnly ? 0 : parsed.data.adSpend;
+    const profitPctVal = supplierOnly ? 0 : parsed.data.profitPercentage;
+
     const product = await Product.create({
-      ...parsed.data,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      category: parsed.data.category,
+      price: parsed.data.price,
+      stock: parsed.data.stock,
+      supplier: supplierRef,
+      supplierName,
+      profitPercentage: profitPctVal,
+      adSpend: adSpendVal,
       sizes: Array.isArray(sizes) ? sizes.filter(Boolean) : [],
       colors: Array.isArray(colors)
         ? colors
@@ -230,8 +310,8 @@ const createProduct = async (req, res, next) => {
         : [],
       images: uploadedImages,
       adSpendLogs:
-        parsed.data.adSpend > 0
-          ? [{ amount: parsed.data.adSpend, note: 'Initial ad spend', addedBy: req.user._id }]
+        adSpendVal > 0
+          ? [{ amount: adSpendVal, note: 'Initial ad spend', addedBy: req.user._id }]
           : [],
       createdBy: req.user._id,
     });
@@ -247,18 +327,41 @@ const createProduct = async (req, res, next) => {
 
 const updateProduct = async (req, res, next) => {
   try {
+    const supplierOnly = isSupplierOnly(req.user);
     const product = await Product.findById(req.params.id);
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found.' });
     }
 
-    const allowedFields = ['name', 'description', 'category', 'supplierName', 'price', 'profitPercentage', 'stock'];
+    if (supplierOnly && product.supplier?.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ success: false, message: 'Access denied.' });
+    }
+
+    const allowedFields = supplierOnly
+      ? ['name', 'description', 'category', 'price', 'stock']
+      : ['name', 'description', 'category', 'supplierName', 'price', 'profitPercentage', 'stock'];
+
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
         if (field === 'price' || field === 'profitPercentage' || field === 'stock') {
           product[field] = Number(req.body[field]);
         } else {
           product[field] = req.body[field];
+        }
+      }
+    }
+
+    if (!supplierOnly && req.body.supplierId !== undefined) {
+      const sid = req.body.supplierId.toString().trim();
+      if (!sid) {
+        product.supplier = null;
+      } else if (mongoose.Types.ObjectId.isValid(sid)) {
+        const supUser = await User.findOne({ _id: sid, isSupplier: true }).lean();
+        if (supUser) {
+          product.supplier = supUser._id;
+          if (!req.body.supplierName) {
+            product.supplierName = supUser.supplierInfo?.name || supUser.username;
+          }
         }
       }
     }
@@ -358,9 +461,14 @@ const addAdSpend = async (req, res, next) => {
 
 const deleteProduct = async (req, res, next) => {
   try {
+    const supplierOnly = isSupplierOnly(req.user);
     const product = await Product.findById(req.params.id);
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found.' });
+    }
+
+    if (supplierOnly && product.supplier?.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ success: false, message: 'Access denied.' });
     }
 
     if (product.images && product.images.length > 0) {

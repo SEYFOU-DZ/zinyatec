@@ -90,8 +90,50 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
+const requireAdminOrModeratorOrSupplier = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      message: 'Authentication required.',
+    });
+  }
+
+  if (!req.user.isAdmin && !req.user.isModerator && !req.user.isSupplier) {
+    return res.status(403).json({
+      success: false,
+      code: 'PENDING_ROLE',
+      message: 'Access denied. Your account is awaiting approval.',
+    });
+  }
+
+  next();
+};
+
+const requireSupplier = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      message: 'Authentication required.',
+    });
+  }
+
+  if (!req.user.isSupplier) {
+    return res.status(403).json({
+      success: false,
+      code: 'SUPPLIER_ONLY',
+      message: 'Access denied. Supplier privileges required.',
+    });
+  }
+
+  next();
+};
+
 module.exports = {
   requireAuth,
   requireAdminOrModerator,
+  requireAdminOrModeratorOrSupplier,
+  requireSupplier,
   requireAdmin,
 };

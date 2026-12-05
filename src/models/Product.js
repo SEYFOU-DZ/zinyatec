@@ -48,6 +48,12 @@ const productSchema = new mongoose.Schema(
       enum: CATEGORY_KEYS,
       index: true,
     },
+    supplier: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
     supplierName: {
       type: String,
       trim: true,

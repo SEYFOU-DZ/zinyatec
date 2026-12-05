@@ -11,6 +11,7 @@ const { notFoundHandler, errorHandler } = require('./middleware/errorMiddleware'
 
 const authRoutes = require('./routes/authRoutes');
 const userRoutes = require('./routes/userRoutes');
+const supplierRoutes = require('./routes/supplierRoutes');
 const productRoutes = require('./routes/productRoutes');
 const saleRoutes = require('./routes/saleRoutes');
 const analyticsRoutes = require('./routes/analyticsRoutes');
@@ -77,6 +78,7 @@ app.get('/api/health', (_req, res) => {
 // 6. API Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
+app.use('/api/suppliers', supplierRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/sales', saleRoutes);
 app.use('/api/analytics', analyticsRoutes);
