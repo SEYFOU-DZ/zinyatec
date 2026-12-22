@@ -1,8 +1,19 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
 const User = require('../models/User');
 const Product = require('../models/Product');
 const Sale = require('../models/Sale');
+
+const hashApiKey = (rawKey) => crypto.createHash('sha256').update(rawKey).digest('hex');
+
+const issueNewApiKey = async (supplierUser) => {
+  const rawKey = `zyn_sup_${crypto.randomBytes(24).toString('hex')}`;
+  supplierUser.apiKeyHash = hashApiKey(rawKey);
+  supplierUser.apiKeyPrefix = `${rawKey.slice(0, 14)}...${rawKey.slice(-4)}`;
+  await supplierUser.save();
+  return { apiKey: rawKey, apiKeyPrefix: supplierUser.apiKeyPrefix };
+};
 
 const createSupplierSchema = z.object({
   username: z
@@ -54,15 +65,30 @@ const listSuppliers = async (req, res, next) => {
     const suppliers = await User.find(filter).sort({ createdAt: -1 }).lean();
     const supplierIds = suppliers.map((s) => s._id);
 
-    const productAgg = await Product.aggregate([
-      { $match: { supplier: { $in: supplierIds } } },
-      {
-        $group: {
-          _id: '$supplier',
-          productCount: { $sum: 1 },
-          totalStock: { $sum: '$stock' },
+    const [productAgg, salesAgg] = await Promise.all([
+      Product.aggregate([
+        { $match: { supplier: { $in: supplierIds } } },
+        {
+          $group: {
+            _id: '$supplier',
+            productCount: { $sum: 1 },
+            totalStock: { $sum: '$stock' },
+            totalAdSpend: { $sum: '$adSpend' },
+          },
         },
-      },
+      ]),
+      Sale.aggregate([
+        { $match: { supplier: { $in: supplierIds }, status: { $ne: 'cancelled' } } },
+        {
+          $group: {
+            _id: { supplier: '$supplier', status: '$status' },
+            units: { $sum: '$quantity' },
+            orders: { $sum: 1 },
+            revenue: { $sum: '$totalAmount' },
+            commission: { $sum: '$commissionAmount' },
+          },
+        },
+      ]),
     ]);
 
     const aggMap = {};
@@ -70,20 +96,58 @@ const listSuppliers = async (req, res, next) => {
       aggMap[row._id.toString()] = {
         productCount: row.productCount,
         totalStock: row.totalStock,
+        totalAdSpend: Number((row.totalAdSpend || 0).toFixed(2)),
+        soldUnits: 0,
+        pendingOrders: 0,
+        realizedRevenue: 0,
+        realizedCommission: 0,
       };
+    }
+
+    for (const row of salesAgg) {
+      const sid = row._id.supplier.toString();
+      if (!aggMap[sid]) {
+        aggMap[sid] = {
+          productCount: 0,
+          totalStock: 0,
+          totalAdSpend: 0,
+          soldUnits: 0,
+          pendingOrders: 0,
+          realizedRevenue: 0,
+          realizedCommission: 0,
+        };
+      }
+      if (row._id.status === 'delivered') {
+        aggMap[sid].soldUnits += row.units;
+        aggMap[sid].realizedRevenue = Number((aggMap[sid].realizedRevenue + row.revenue).toFixed(2));
+        aggMap[sid].realizedCommission = Number((aggMap[sid].realizedCommission + row.commission).toFixed(2));
+      } else if (row._id.status === 'pending_admin') {
+        aggMap[sid].pendingOrders += row.orders;
+      }
     }
 
     res.json({
       success: true,
-      suppliers: suppliers.map((s) => ({
-        id: s._id,
-        username: s.username,
-        supplierInfo: s.supplierInfo || { name: '', phone: '', address: '', notes: '' },
-        productCount: aggMap[s._id.toString()]?.productCount || 0,
-        totalStock: aggMap[s._id.toString()]?.totalStock || 0,
-        createdAt: s.createdAt,
-        lastLoginAt: s.lastLoginAt,
-      })),
+      suppliers: suppliers.map((s) => {
+        const stats = aggMap[s._id.toString()] || {
+          productCount: 0,
+          totalStock: 0,
+          totalAdSpend: 0,
+          soldUnits: 0,
+          pendingOrders: 0,
+          realizedRevenue: 0,
+          realizedCommission: 0,
+        };
+        return {
+          id: s._id,
+          username: s.username,
+          supplierInfo: s.supplierInfo || { name: '', phone: '', address: '', notes: '' },
+          apiKeyPrefix: s.apiKeyPrefix || null,
+          ...stats,
+          createdAt: s.createdAt,
+          lastLoginAt: s.lastLoginAt,
+        };
+      }),
     });
   } catch (err) {
     next(err);
@@ -110,7 +174,7 @@ const createSupplier = async (req, res, next) => {
     }
 
     const passwordHash = await bcrypt.hash(parsed.data.password, 12);
-    const user = await User.create({
+    const user = new User({
       username,
       passwordHash,
       isAdmin: false,
@@ -124,9 +188,12 @@ const createSupplier = async (req, res, next) => {
       },
     });
 
+    const { apiKey } = await issueNewApiKey(user);
+
     res.status(201).json({
       success: true,
       supplier: user.toSafeObject(),
+      apiKey,
     });
   } catch (err) {
     next(err);
@@ -144,30 +211,53 @@ const getSupplierDetail = async (req, res, next) => {
     const productIds = products.map((p) => p._id);
 
     const salesAgg = await Sale.aggregate([
-      { $match: { product: { $in: productIds }, status: { $ne: 'cancelled' } } },
+      { $match: { supplier: supplier._id, status: { $ne: 'cancelled' } } },
+      {
+        $unwind: {
+          path: '$items',
+          preserveNullAndEmptyArrays: true,
+        },
+      },
       {
         $group: {
-          _id: { product: '$product', status: '$status' },
-          units: { $sum: '$quantity' },
-          revenue: { $sum: '$totalAmount' },
-          commission: { $sum: '$commissionAmount' },
+          _id: {
+            product: { $ifNull: ['$items.product', '$product'] },
+            status: '$status',
+          },
+          units: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
+          revenue: { $sum: { $ifNull: ['$items.lineTotal', '$totalAmount'] } },
+          commission: { $sum: { $ifNull: ['$items.commissionAmount', '$commissionAmount'] } },
         },
       },
     ]);
 
     const statsMap = {};
+    let totalSoldUnits = 0;
+    let totalInDeliveryUnits = 0;
+    let totalRealizedRevenue = 0;
+    let totalRealizedCommission = 0;
+
     for (const row of salesAgg) {
-      const pid = row._id.product.toString();
+      const pid = row._id.product?.toString();
+      if (!pid) continue;
       if (!statsMap[pid]) {
-        statsMap[pid] = { deliveredUnits: 0, inDeliveryUnits: 0, deliveredRevenue: 0 };
+        statsMap[pid] = { deliveredUnits: 0, inDeliveryUnits: 0, pendingUnits: 0, deliveredRevenue: 0 };
       }
       if (row._id.status === 'delivered') {
         statsMap[pid].deliveredUnits += row.units;
         statsMap[pid].deliveredRevenue += row.revenue;
-      } else if (row._id.status === 'in_delivery') {
+        totalSoldUnits += row.units;
+        totalRealizedRevenue += row.revenue;
+        totalRealizedCommission += row.commission;
+      } else if (row._id.status === 'in_delivery' || row._id.status === 'awaiting_delivery') {
         statsMap[pid].inDeliveryUnits += row.units;
+        totalInDeliveryUnits += row.units;
+      } else if (row._id.status === 'pending_admin') {
+        statsMap[pid].pendingUnits += row.units;
       }
     }
+
+    const totalAdSpend = products.reduce((acc, p) => acc + (p.adSpend || 0), 0);
 
     res.json({
       success: true,
@@ -175,14 +265,52 @@ const getSupplierDetail = async (req, res, next) => {
         id: supplier._id,
         username: supplier.username,
         supplierInfo: supplier.supplierInfo || { name: '', phone: '', address: '', notes: '' },
+        apiKeyPrefix: supplier.apiKeyPrefix || null,
+        totalAdSpend: Number(totalAdSpend.toFixed(2)),
+        totalSoldUnits,
+        totalInDeliveryUnits,
+        totalRealizedRevenue: Number(totalRealizedRevenue.toFixed(2)),
+        totalRealizedCommission: Number(totalRealizedCommission.toFixed(2)),
+        netProfit: Number((totalRealizedCommission - totalAdSpend).toFixed(2)),
         createdAt: supplier.createdAt,
         lastLoginAt: supplier.lastLoginAt,
       },
       products: products.map((p) => ({
         ...p,
-        stats: statsMap[p._id.toString()] || { deliveredUnits: 0, inDeliveryUnits: 0, deliveredRevenue: 0 },
+        stats: statsMap[p._id.toString()] || {
+          deliveredUnits: 0,
+          inDeliveryUnits: 0,
+          pendingUnits: 0,
+          deliveredRevenue: 0,
+        },
       })),
     });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const regenerateSupplierApiKey = async (req, res, next) => {
+  try {
+    const supplier = await User.findOne({ _id: req.params.id, isSupplier: true });
+    if (!supplier) {
+      return res.status(404).json({ success: false, message: 'Supplier not found.' });
+    }
+    const { apiKey, apiKeyPrefix } = await issueNewApiKey(supplier);
+    res.json({ success: true, apiKey, apiKeyPrefix });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const regenerateMyApiKey = async (req, res, next) => {
+  try {
+    const supplier = await User.findById(req.user._id);
+    if (!supplier || !supplier.isSupplier) {
+      return res.status(403).json({ success: false, message: 'Supplier account required.' });
+    }
+    const { apiKey, apiKeyPrefix } = await issueNewApiKey(supplier);
+    res.json({ success: true, apiKey, apiKeyPrefix });
   } catch (err) {
     next(err);
   }
@@ -190,44 +318,63 @@ const getSupplierDetail = async (req, res, next) => {
 
 const getMySupplierSummary = async (req, res, next) => {
   try {
-    const products = await Product.find({ supplier: req.user._id })
-      .select('name category price stock images sizes colors createdAt')
-      .sort({ createdAt: -1 })
-      .lean();
-
-    const productIds = products.map((p) => p._id);
-
-    const salesAgg = await Sale.aggregate([
-      { $match: { product: { $in: productIds }, status: { $ne: 'cancelled' } } },
-      {
-        $group: {
-          _id: { product: '$product', status: '$status' },
-          units: { $sum: '$quantity' },
-          totalAmount: { $sum: '$totalAmount' },
-          commissionAmount: { $sum: '$commissionAmount' },
+    const [products, salesAgg, recentOrders, me] = await Promise.all([
+      Product.find({ supplier: req.user._id })
+        .select('name barcode category price stock images sizes colors createdAt')
+        .sort({ createdAt: -1 })
+        .lean(),
+      Sale.aggregate([
+        { $match: { supplier: req.user._id, status: { $ne: 'cancelled' } } },
+        {
+          $unwind: {
+            path: '$items',
+            preserveNullAndEmptyArrays: true,
+          },
         },
-      },
+        {
+          $group: {
+            _id: {
+              product: { $ifNull: ['$items.product', '$product'] },
+              status: '$status',
+            },
+            units: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
+            totalAmount: { $sum: { $ifNull: ['$items.lineTotal', '$totalAmount'] } },
+            commissionAmount: { $sum: { $ifNull: ['$items.commissionAmount', '$commissionAmount'] } },
+          },
+        },
+      ]),
+      Sale.find({ supplier: req.user._id })
+        .select('-profitPercentage -commissionAmount -items.profitPercentage -items.commissionAmount')
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
+      User.findById(req.user._id).select('apiKeyPrefix').lean(),
     ]);
 
     const statsMap = {};
     let totalSoldUnits = 0;
-    let totalPendingUnits = 0;
+    let totalPendingAdminUnits = 0;
+    let totalInDeliveryUnits = 0;
     let totalEarned = 0;
 
     for (const row of salesAgg) {
-      const pid = row._id.product.toString();
+      const pid = row._id.product?.toString();
+      if (!pid) continue;
       if (!statsMap[pid]) {
         statsMap[pid] = { soldUnits: 0, pendingUnits: 0, earned: 0 };
       }
-      const supplierShare = Number((row.totalAmount - row.commissionAmount).toFixed(2));
+      const supplierShare = Number(((row.totalAmount || 0) - (row.commissionAmount || 0)).toFixed(2));
       if (row._id.status === 'delivered') {
         statsMap[pid].soldUnits += row.units;
         statsMap[pid].earned = Number((statsMap[pid].earned + supplierShare).toFixed(2));
         totalSoldUnits += row.units;
         totalEarned = Number((totalEarned + supplierShare).toFixed(2));
-      } else if (row._id.status === 'in_delivery') {
+      } else if (row._id.status === 'pending_admin') {
         statsMap[pid].pendingUnits += row.units;
-        totalPendingUnits += row.units;
+        totalPendingAdminUnits += row.units;
+      } else if (row._id.status === 'awaiting_delivery' || row._id.status === 'in_delivery') {
+        statsMap[pid].pendingUnits += row.units;
+        totalInDeliveryUnits += row.units;
       }
     }
 
@@ -235,17 +382,21 @@ const getMySupplierSummary = async (req, res, next) => {
 
     res.json({
       success: true,
+      apiKeyPrefix: me?.apiKeyPrefix || null,
       kpis: {
         totalProducts: products.length,
         totalStock,
         totalSoldUnits,
-        totalPendingUnits,
+        totalPendingAdminUnits,
+        totalPendingUnits: totalPendingAdminUnits + totalInDeliveryUnits,
+        totalInDeliveryUnits,
         totalEarned,
       },
       products: products.map((p) => ({
         ...p,
         stats: statsMap[p._id.toString()] || { soldUnits: 0, pendingUnits: 0, earned: 0 },
       })),
+      recentOrders,
     });
   } catch (err) {
     next(err);
@@ -253,9 +404,12 @@ const getMySupplierSummary = async (req, res, next) => {
 };
 
 module.exports = {
+  hashApiKey,
   listSupplierOptions,
   listSuppliers,
   createSupplier,
   getSupplierDetail,
+  regenerateSupplierApiKey,
+  regenerateMyApiKey,
   getMySupplierSummary,
 };

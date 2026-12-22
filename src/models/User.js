@@ -36,6 +36,16 @@ const userSchema = new mongoose.Schema(
       address: { type: String, trim: true, default: '' },
       notes: { type: String, trim: true, default: '' },
     },
+    apiKeyHash: {
+      type: String,
+      default: null,
+      select: false,
+      index: { unique: true, sparse: true },
+    },
+    apiKeyPrefix: {
+      type: String,
+      default: null,
+    },
     refreshTokenHash: {
       type: String,
       default: null,
@@ -59,6 +69,7 @@ userSchema.methods.toSafeObject = function () {
     isModerator: this.isModerator,
     isSupplier: Boolean(this.isSupplier),
     supplierInfo: this.supplierInfo || { name: '', phone: '', address: '', notes: '' },
+    apiKeyPrefix: this.apiKeyPrefix || null,
     lastLoginAt: this.lastLoginAt,
     createdAt: this.createdAt,
     updatedAt: this.updatedAt,

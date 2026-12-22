@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { z } = require('zod');
 const mongoose = require('mongoose');
 const Product = require('../models/Product');
@@ -9,6 +10,8 @@ const {
   uploadBufferToCloudinary,
   deleteFromCloudinary,
 } = require('../config/cloudinary');
+
+const generateBarcode = () => `ZYN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
 const isSupplierOnly = (user) => Boolean(user && user.isSupplier && !user.isAdmin && !user.isModerator);
 
@@ -54,6 +57,7 @@ const listProducts = async (req, res, next) => {
         { name: { $regex: q, $options: 'i' } },
         { description: { $regex: q, $options: 'i' } },
         { supplierName: { $regex: q, $options: 'i' } },
+        { barcode: { $regex: q, $options: 'i' } },
       ];
     }
 
@@ -221,8 +225,41 @@ const getProductById = async (req, res, next) => {
   }
 };
 
+const getProductByBarcode = async (req, res, next) => {
+  try {
+    const supplierOnly = isSupplierOnly(req.user);
+    const barcode = (req.params.barcode || '').toString().trim().toUpperCase();
+    if (!barcode) {
+      return res.status(400).json({ success: false, message: 'Barcode is required.' });
+    }
+
+    const filter = { barcode };
+    if (supplierOnly) {
+      filter.supplier = req.user._id;
+    }
+
+    const product = await Product.findOne(filter)
+      .populate('supplier', 'username supplierInfo')
+      .lean();
+
+    if (!product) {
+      return res.status(404).json({ success: false, message: 'Product not found for this barcode.' });
+    }
+
+    if (supplierOnly) {
+      const { adSpend, adSpendLogs, profitPercentage, ...safeProduct } = product;
+      return res.json({ success: true, product: safeProduct });
+    }
+
+    res.json({ success: true, product });
+  } catch (err) {
+    next(err);
+  }
+};
+
 const createProductSchema = z.object({
   name: z.string().trim().min(1, 'Product name is required').max(160),
+  barcode: z.string().trim().max(64).optional().default(''),
   description: z.string().trim().max(2000).optional().default(''),
   category: z.enum(CATEGORY_KEYS),
   supplierId: z.string().trim().optional().default(''),
@@ -291,9 +328,11 @@ const createProduct = async (req, res, next) => {
 
     const adSpendVal = supplierOnly ? 0 : parsed.data.adSpend;
     const profitPctVal = supplierOnly ? 0 : parsed.data.profitPercentage;
+    const barcodeVal = generateBarcode();
 
     const product = await Product.create({
       name: parsed.data.name,
+      barcode: barcodeVal,
       description: parsed.data.description,
       category: parsed.data.category,
       price: parsed.data.price,
@@ -339,7 +378,7 @@ const updateProduct = async (req, res, next) => {
 
     const allowedFields = supplierOnly
       ? ['name', 'description', 'category', 'price', 'stock']
-      : ['name', 'description', 'category', 'supplierName', 'price', 'profitPercentage', 'stock'];
+      : ['name', 'description', 'category', 'price', 'profitPercentage', 'stock'];
 
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
@@ -355,13 +394,12 @@ const updateProduct = async (req, res, next) => {
       const sid = req.body.supplierId.toString().trim();
       if (!sid) {
         product.supplier = null;
+        product.supplierName = '';
       } else if (mongoose.Types.ObjectId.isValid(sid)) {
         const supUser = await User.findOne({ _id: sid, isSupplier: true }).lean();
         if (supUser) {
           product.supplier = supUser._id;
-          if (!req.body.supplierName) {
-            product.supplierName = supUser.supplierInfo?.name || supUser.username;
-          }
+          product.supplierName = supUser.supplierInfo?.name || supUser.username;
         }
       }
     }
@@ -380,14 +418,12 @@ const updateProduct = async (req, res, next) => {
       }
     }
 
-    // Handle removed images
     const removedPublicIds = parseJsonField(req.body.removedPublicIds, []);
     if (Array.isArray(removedPublicIds) && removedPublicIds.length > 0) {
       await Promise.all(removedPublicIds.map((pid) => deleteFromCloudinary(pid)));
       product.images = product.images.filter((img) => !removedPublicIds.includes(img.publicId));
     }
 
-    // Handle newly uploaded images
     if (req.files && req.files.length > 0) {
       if (!isCloudinaryConfigured()) {
         return res.status(400).json({
@@ -407,7 +443,6 @@ const updateProduct = async (req, res, next) => {
       });
     }
 
-    // Update main image if mainImageIndex is provided
     if (req.body.mainImageIndex !== undefined && product.images.length > 0) {
       const idx = Math.max(0, Math.min(product.images.length - 1, parseInt(req.body.mainImageIndex, 10) || 0));
       product.images.forEach((img, i) => {
@@ -486,6 +521,7 @@ module.exports = {
   getCategories,
   listProducts,
   getProductById,
+  getProductByBarcode,
   createProduct,
   updateProduct,
   addAdSpend,

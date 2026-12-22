@@ -92,6 +92,7 @@ const getOverview = async (_req, res, next) => {
     let inDeliveryProfit = 0;
     let inDeliveryUnits = 0;
     let inDeliveryOrders = 0;
+    let pendingAdminOrders = 0;
 
     for (const row of salesTotalsAgg) {
       if (row._id === 'delivered') {
@@ -99,17 +100,18 @@ const getOverview = async (_req, res, next) => {
         realizedProfit = row.profit;
         deliveredUnits = row.units;
         deliveredOrders = row.orders;
-      } else if (row._id === 'in_delivery') {
-        inDeliveryRevenue = row.revenue;
-        inDeliveryProfit = row.profit;
-        inDeliveryUnits = row.units;
-        inDeliveryOrders = row.orders;
+      } else if (row._id === 'in_delivery' || row._id === 'awaiting_delivery') {
+        inDeliveryRevenue += row.revenue;
+        inDeliveryProfit += row.profit;
+        inDeliveryUnits += row.units;
+        inDeliveryOrders += row.orders;
+      } else if (row._id === 'pending_admin') {
+        pendingAdminOrders += row.orders;
       }
     }
 
     const netProfit = Number((realizedProfit - totalAdSpend).toFixed(2));
 
-    // Merge category product counts + category sales
     const catMap = {};
     for (const c of categoryProductsAgg) {
       catMap[c._id] = {
@@ -164,6 +166,7 @@ const getOverview = async (_req, res, next) => {
         inDeliveryProfit: Number(inDeliveryProfit.toFixed(2)),
         inDeliveryUnits,
         inDeliveryOrders,
+        pendingAdminOrders,
         totalAdSpend: Number(totalAdSpend.toFixed(2)),
         netProfit,
       },

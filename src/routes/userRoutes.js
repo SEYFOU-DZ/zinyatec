@@ -4,7 +4,6 @@ const { requireAuth, requireAdmin } = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
-// Strictly Admin-only routes
 router.use(requireAuth, requireAdmin);
 
 router.get('/', userController.listUsers);

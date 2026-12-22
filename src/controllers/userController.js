@@ -52,7 +52,6 @@ const updateUserRole = async (req, res, next) => {
       });
     }
 
-    // Prevent an Admin from accidentally removing their own Admin privileges
     if (
       targetUser._id.toString() === req.user._id.toString() &&
       parsed.data.isAdmin === false

@@ -36,6 +36,13 @@ const productSchema = new mongoose.Schema(
       trim: true,
       maxlength: 160,
     },
+    barcode: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      default: null,
+      index: { unique: true, sparse: true },
+    },
     description: {
       type: String,
       trim: true,
@@ -107,6 +114,6 @@ const productSchema = new mongoose.Schema(
   }
 );
 
-productSchema.index({ name: 'text', description: 'text', supplierName: 'text' });
+productSchema.index({ name: 'text', description: 'text', supplierName: 'text', barcode: 'text' });
 
 module.exports = mongoose.model('Product', productSchema);

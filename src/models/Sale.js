@@ -1,8 +1,89 @@
 const mongoose = require('mongoose');
 const { CATEGORY_KEYS } = require('../config/categories');
 
+const saleItemSchema = new mongoose.Schema(
+  {
+    product: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Product',
+      required: true,
+    },
+    productName: {
+      type: String,
+      required: true,
+    },
+    barcode: {
+      type: String,
+      default: null,
+    },
+    category: {
+      type: String,
+      enum: CATEGORY_KEYS,
+      required: true,
+    },
+    size: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    color: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    quantity: {
+      type: Number,
+      required: true,
+      min: 1,
+    },
+    unitPrice: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+    lineTotal: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+    profitPercentage: {
+      type: Number,
+      required: true,
+      min: 0,
+      max: 100,
+    },
+    commissionAmount: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+  },
+  { _id: false }
+);
+
 const saleSchema = new mongoose.Schema(
   {
+    batchId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    supplier: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    source: {
+      type: String,
+      enum: ['admin', 'supplier', 'api'],
+      default: 'admin',
+      index: true,
+    },
+    items: {
+      type: [saleItemSchema],
+      default: [],
+    },
     product: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Product',
@@ -58,8 +139,8 @@ const saleSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['in_delivery', 'delivered', 'cancelled'],
-      default: 'in_delivery',
+      enum: ['pending_admin', 'awaiting_delivery', 'in_delivery', 'delivered', 'cancelled'],
+      default: 'pending_admin',
       index: true,
     },
     customerInfo: {
@@ -78,6 +159,10 @@ const saleSchema = new mongoose.Schema(
     },
     ecotrackStatus: {
       type: String,
+      default: null,
+    },
+    ecotrackLastSyncAt: {
+      type: Date,
       default: null,
     },
     deliveredAt: {

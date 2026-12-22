@@ -12,11 +12,13 @@ const router = express.Router();
 router.use(requireAuth, requireAdminOrModeratorOrSupplier);
 
 router.get('/categories', productController.getCategories);
+router.get('/barcode/:barcode', productController.getProductByBarcode);
 router.get('/', productController.listProducts);
 router.get('/:id', productController.getProductById);
-router.post('/', upload.array('images', 10), productController.createProduct);
-router.put('/:id', upload.array('images', 10), productController.updateProduct);
+
+router.post('/', requireAdminOrModerator, upload.array('images', 10), productController.createProduct);
+router.put('/:id', requireAdminOrModerator, upload.array('images', 10), productController.updateProduct);
 router.post('/:id/ad-spend', requireAdminOrModerator, productController.addAdSpend);
-router.delete('/:id', productController.deleteProduct);
+router.delete('/:id', requireAdminOrModerator, productController.deleteProduct);
 
 module.exports = router;

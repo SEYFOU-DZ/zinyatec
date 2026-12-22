@@ -139,10 +139,81 @@ const deleteOrder = async (trackingId) => {
   }
 };
 
+const mapEcotrackStatusToLocal = (rawStatus = '', rawGlobalStatus = '') => {
+  const s = `${rawStatus}`.toLowerCase().trim();
+  const g = `${rawGlobalStatus}`.toLowerCase().trim();
+
+  if (
+    s.includes('livr') ||
+    s.includes('encaisse') ||
+    s.includes('encaissé') ||
+    g.includes('livr')
+  ) {
+    return 'delivered';
+  }
+
+  if (
+    s.includes('retour') ||
+    s.includes('annul') ||
+    s.includes('echec') ||
+    s.includes('échec') ||
+    g.includes('retour') ||
+    g.includes('annul')
+  ) {
+    return 'cancelled';
+  }
+
+  if (s === 'prete_a_expedier' || s.includes('prete_a_expedier')) {
+    return 'awaiting_delivery';
+  }
+
+  if (s || g) {
+    return 'in_delivery';
+  }
+
+  return null;
+};
+
+const fetchOrderStatusesByTrackings = async (trackingIds = []) => {
+  const result = {};
+  if (!isEcotrackConfigured() || !Array.isArray(trackingIds) || trackingIds.length === 0) {
+    return result;
+  }
+
+  const wanted = new Set(trackingIds.filter(Boolean));
+  if (wanted.size === 0) return result;
+
+  const maxPages = 10;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const data = await ecotrackRequest(`/api/v1/get/orders?page=${page}`);
+    const orders = Array.isArray(data?.data) ? data.data : [];
+    if (orders.length === 0) break;
+
+    for (const order of orders) {
+      if (order?.tracking && wanted.has(order.tracking)) {
+        result[order.tracking] = {
+          ecotrackStatus: order.status || order.global_status || null,
+          globalStatus: order.global_status || null,
+          localStatus: mapEcotrackStatusToLocal(order.status, order.global_status),
+          livredAt: order.livred_at || null,
+        };
+        wanted.delete(order.tracking);
+      }
+    }
+
+    if (wanted.size === 0) break;
+    if (data?.last_page && page >= data.last_page) break;
+  }
+
+  return result;
+};
+
 module.exports = {
   isEcotrackConfigured,
   getWilayas,
   getCommunes,
   createOrder,
   deleteOrder,
+  mapEcotrackStatusToLocal,
+  fetchOrderStatusesByTrackings,
 };

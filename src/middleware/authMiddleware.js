@@ -1,10 +1,6 @@
 const User = require('../models/User');
 const { verifyAccessToken } = require('../utils/tokens');
 
-/**
- * Ensures the request has a valid, non-expired accessToken cookie.
- * Attaches the fresh user document from MongoDB to req.user so role changes take effect immediately.
- */
 const requireAuth = async (req, res, next) => {
   try {
     const token = req.cookies?.accessToken;
@@ -43,10 +39,6 @@ const requireAuth = async (req, res, next) => {
   }
 };
 
-/**
- * Ensures the authenticated user is either an Admin or a Moderator.
- * Newly registered users have isAdmin=false and isModerator=false and are blocked here.
- */
 const requireAdminOrModerator = (req, res, next) => {
   if (!req.user) {
     return res.status(401).json({
@@ -67,9 +59,6 @@ const requireAdminOrModerator = (req, res, next) => {
   next();
 };
 
-/**
- * Ensures the authenticated user is an Admin (isAdmin === true).
- */
 const requireAdmin = (req, res, next) => {
   if (!req.user) {
     return res.status(401).json({

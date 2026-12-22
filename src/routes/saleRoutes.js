@@ -1,16 +1,23 @@
 const express = require('express');
 const saleController = require('../controllers/saleController');
-const { requireAuth, requireAdminOrModerator } = require('../middleware/authMiddleware');
+const {
+  requireAuth,
+  requireAdminOrModerator,
+  requireAdminOrModeratorOrSupplier,
+} = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
-router.use(requireAuth, requireAdminOrModerator);
+router.use(requireAuth, requireAdminOrModeratorOrSupplier);
 
-router.get('/', saleController.listSales);
-router.get('/breakdown', saleController.getProductSalesBreakdown);
 router.get('/ecotrack/wilayas', saleController.listEcotrackWilayas);
 router.get('/ecotrack/communes', saleController.listEcotrackCommunes);
+router.get('/', saleController.listSales);
 router.post('/', saleController.createSale);
-router.patch('/:id/status', saleController.updateSaleStatus);
+
+router.get('/breakdown', requireAdminOrModerator, saleController.getProductSalesBreakdown);
+router.post('/ecotrack/sync', requireAdminOrModerator, saleController.syncEcotrackOrders);
+router.patch('/:id/confirm', requireAdminOrModerator, saleController.confirmOrder);
+router.patch('/:id/status', requireAdminOrModerator, saleController.updateSaleStatus);
 
 module.exports = router;

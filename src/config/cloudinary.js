@@ -18,7 +18,6 @@ const isCloudinaryConfigured = () => {
   );
 };
 
-// Use memory storage so we can validate files strictly and upload buffer to Cloudinary
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
