@@ -8,6 +8,15 @@ const saleItemSchema = new mongoose.Schema(
       ref: 'Product',
       required: true,
     },
+    supplier: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    supplierName: {
+      type: String,
+      default: '',
+    },
     productName: {
       type: String,
       required: true,
@@ -73,6 +82,22 @@ const saleSchema = new mongoose.Schema(
       ref: 'User',
       default: null,
       index: true,
+    },
+    suppliers: {
+      type: [mongoose.Schema.Types.ObjectId],
+      ref: 'User',
+      default: [],
+      index: true,
+    },
+    deliveryFee: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    grandTotal: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
     source: {
       type: String,

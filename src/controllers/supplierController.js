@@ -78,14 +78,26 @@ const listSuppliers = async (req, res, next) => {
         },
       ]),
       Sale.aggregate([
-        { $match: { supplier: { $in: supplierIds }, status: { $ne: 'cancelled' } } },
+        {
+          $match: {
+            status: { $ne: 'cancelled' },
+            $or: [{ 'items.supplier': { $in: supplierIds } }, { supplier: { $in: supplierIds } }],
+          },
+        },
+        { $unwind: { path: '$items', preserveNullAndEmptyArrays: true } },
+        {
+          $addFields: {
+            effectiveSupplier: { $ifNull: ['$items.supplier', '$supplier'] },
+          },
+        },
+        { $match: { effectiveSupplier: { $in: supplierIds } } },
         {
           $group: {
-            _id: { supplier: '$supplier', status: '$status' },
-            units: { $sum: '$quantity' },
+            _id: { supplier: '$effectiveSupplier', status: '$status' },
+            units: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
             orders: { $sum: 1 },
-            revenue: { $sum: '$totalAmount' },
-            commission: { $sum: '$commissionAmount' },
+            revenue: { $sum: { $ifNull: ['$items.lineTotal', '$totalAmount'] } },
+            commission: { $sum: { $ifNull: ['$items.commissionAmount', '$commissionAmount'] } },
           },
         },
       ]),
@@ -211,13 +223,24 @@ const getSupplierDetail = async (req, res, next) => {
     const productIds = products.map((p) => p._id);
 
     const salesAgg = await Sale.aggregate([
-      { $match: { supplier: supplier._id, status: { $ne: 'cancelled' } } },
+      {
+        $match: {
+          status: { $ne: 'cancelled' },
+          $or: [{ 'items.supplier': supplier._id }, { supplier: supplier._id }],
+        },
+      },
       {
         $unwind: {
           path: '$items',
           preserveNullAndEmptyArrays: true,
         },
       },
+      {
+        $addFields: {
+          effectiveSupplier: { $ifNull: ['$items.supplier', '$supplier'] },
+        },
+      },
+      { $match: { effectiveSupplier: supplier._id } },
       {
         $group: {
           _id: {
@@ -324,13 +347,24 @@ const getMySupplierSummary = async (req, res, next) => {
         .sort({ createdAt: -1 })
         .lean(),
       Sale.aggregate([
-        { $match: { supplier: req.user._id, status: { $ne: 'cancelled' } } },
+        {
+          $match: {
+            status: { $ne: 'cancelled' },
+            $or: [{ 'items.supplier': req.user._id }, { supplier: req.user._id }],
+          },
+        },
         {
           $unwind: {
             path: '$items',
             preserveNullAndEmptyArrays: true,
           },
         },
+        {
+          $addFields: {
+            effectiveSupplier: { $ifNull: ['$items.supplier', '$supplier'] },
+          },
+        },
+        { $match: { effectiveSupplier: req.user._id } },
         {
           $group: {
             _id: {
@@ -343,7 +377,9 @@ const getMySupplierSummary = async (req, res, next) => {
           },
         },
       ]),
-      Sale.find({ supplier: req.user._id })
+      Sale.find({
+        $or: [{ 'items.supplier': req.user._id }, { supplier: req.user._id }],
+      })
         .select('-profitPercentage -commissionAmount -items.profitPercentage -items.commissionAmount')
         .sort({ createdAt: -1 })
         .limit(10)
@@ -380,6 +416,11 @@ const getMySupplierSummary = async (req, res, next) => {
 
     const totalStock = products.reduce((acc, p) => acc + (p.stock || 0), 0);
 
+    const { scopeSaleForSupplier } = require('./saleController');
+    const scopedRecentOrders = recentOrders.map((o) =>
+      scopeSaleForSupplier(o, req.user._id.toString())
+    );
+
     res.json({
       success: true,
       apiKeyPrefix: me?.apiKeyPrefix || null,
@@ -396,7 +437,7 @@ const getMySupplierSummary = async (req, res, next) => {
         ...p,
         stats: statsMap[p._id.toString()] || { soldUnits: 0, pendingUnits: 0, earned: 0 },
       })),
-      recentOrders,
+      recentOrders: scopedRecentOrders,
     });
   } catch (err) {
     next(err);

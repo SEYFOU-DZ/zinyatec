@@ -177,17 +177,21 @@ const mapEcotrackStatusToLocal = (rawStatus = '', rawGlobalStatus = '') => {
 const fetchOrderStatusesByTrackings = async (trackingIds = []) => {
   const result = {};
   if (!isEcotrackConfigured() || !Array.isArray(trackingIds) || trackingIds.length === 0) {
-    return result;
+    return { statusMap: result, scannedComplete: false };
   }
 
   const wanted = new Set(trackingIds.filter(Boolean));
-  if (wanted.size === 0) return result;
+  if (wanted.size === 0) return { statusMap: result, scannedComplete: false };
 
-  const maxPages = 10;
+  let scannedComplete = false;
+  const maxPages = 20;
   for (let page = 1; page <= maxPages; page += 1) {
     const data = await ecotrackRequest(`/api/v1/get/orders?page=${page}`);
     const orders = Array.isArray(data?.data) ? data.data : [];
-    if (orders.length === 0) break;
+    if (orders.length === 0) {
+      scannedComplete = true;
+      break;
+    }
 
     for (const order of orders) {
       if (order?.tracking && wanted.has(order.tracking)) {
@@ -201,11 +205,16 @@ const fetchOrderStatusesByTrackings = async (trackingIds = []) => {
       }
     }
 
-    if (wanted.size === 0) break;
-    if (data?.last_page && page >= data.last_page) break;
+    if (wanted.size === 0) {
+      break;
+    }
+    if (data?.last_page && page >= data.last_page) {
+      scannedComplete = true;
+      break;
+    }
   }
 
-  return result;
+  return { statusMap: result, scannedComplete };
 };
 
 module.exports = {

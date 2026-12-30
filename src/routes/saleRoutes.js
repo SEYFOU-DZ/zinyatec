@@ -2,6 +2,7 @@ const express = require('express');
 const saleController = require('../controllers/saleController');
 const {
   requireAuth,
+  requireAdmin,
   requireAdminOrModerator,
   requireAdminOrModeratorOrSupplier,
 } = require('../middleware/authMiddleware');
@@ -19,5 +20,6 @@ router.get('/breakdown', requireAdminOrModerator, saleController.getProductSales
 router.post('/ecotrack/sync', requireAdminOrModerator, saleController.syncEcotrackOrders);
 router.patch('/:id/confirm', requireAdminOrModerator, saleController.confirmOrder);
 router.patch('/:id/status', requireAdminOrModerator, saleController.updateSaleStatus);
+router.delete('/:id', requireAdmin, saleController.deleteOrder);
 
 module.exports = router;

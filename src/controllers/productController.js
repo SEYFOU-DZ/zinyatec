@@ -83,16 +83,23 @@ const listProducts = async (req, res, next) => {
     const salesAgg = await Sale.aggregate([
       {
         $match: {
-          product: { $in: productIds },
           status: { $ne: 'cancelled' },
+          $or: [{ 'items.product': { $in: productIds } }, { product: { $in: productIds } }],
         },
       },
+      { $unwind: { path: '$items', preserveNullAndEmptyArrays: true } },
+      {
+        $addFields: {
+          effectiveProduct: { $ifNull: ['$items.product', '$product'] },
+        },
+      },
+      { $match: { effectiveProduct: { $in: productIds } } },
       {
         $group: {
-          _id: { product: '$product', status: '$status' },
-          units: { $sum: '$quantity' },
-          revenue: { $sum: '$totalAmount' },
-          commission: { $sum: '$commissionAmount' },
+          _id: { product: '$effectiveProduct', status: '$status' },
+          units: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
+          revenue: { $sum: { $ifNull: ['$items.lineTotal', '$totalAmount'] } },
+          commission: { $sum: { $ifNull: ['$items.commissionAmount', '$commissionAmount'] } },
         },
       },
     ]);
@@ -113,7 +120,7 @@ const listProducts = async (req, res, next) => {
         statsMap[pid].deliveredUnits += row.units;
         statsMap[pid].deliveredCommission += row.commission;
         statsMap[pid].earned = Number((statsMap[pid].earned + (row.revenue - row.commission)).toFixed(2));
-      } else if (row._id.status === 'in_delivery') {
+      } else if (row._id.status === 'in_delivery' || row._id.status === 'awaiting_delivery') {
         statsMap[pid].inDeliveryUnits += row.units;
         statsMap[pid].inDeliveryCommission += row.commission;
       }
@@ -181,13 +188,29 @@ const getProductById = async (req, res, next) => {
     }
 
     const variantBreakdown = await Sale.aggregate([
-      { $match: { product: product._id, status: { $ne: 'cancelled' } } },
+      {
+        $match: {
+          status: { $ne: 'cancelled' },
+          $or: [{ 'items.product': product._id }, { product: product._id }],
+        },
+      },
+      { $unwind: { path: '$items', preserveNullAndEmptyArrays: true } },
+      {
+        $addFields: {
+          effectiveProduct: { $ifNull: ['$items.product', '$product'] },
+        },
+      },
+      { $match: { effectiveProduct: product._id } },
       {
         $group: {
-          _id: { size: '$size', color: '$color', status: '$status' },
-          quantity: { $sum: '$quantity' },
-          totalAmount: { $sum: '$totalAmount' },
-          commissionAmount: { $sum: '$commissionAmount' },
+          _id: {
+            size: { $ifNull: ['$items.size', '$size'] },
+            color: { $ifNull: ['$items.color', '$color'] },
+            status: '$status',
+          },
+          quantity: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
+          totalAmount: { $sum: { $ifNull: ['$items.lineTotal', '$totalAmount'] } },
+          commissionAmount: { $sum: { $ifNull: ['$items.commissionAmount', '$commissionAmount'] } },
         },
       },
       { $sort: { quantity: -1 } },

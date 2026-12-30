@@ -16,15 +16,25 @@ const orderItemSchema = z.object({
   quantity: z.coerce.number().int().min(1).max(1000).default(1),
 });
 
-const customerInfoSchema = z.object({
-  name: z.string().trim().min(2, 'Customer name is required').max(120),
-  phone: z.string().trim().min(8, 'Valid phone number is required').max(40),
-  wilayaId: z.coerce.number().int().min(1, 'Wilaya is required').max(100),
-  wilaya: z.string().trim().min(1, 'Wilaya name is required').max(80),
-  commune: z.string().trim().min(1, 'Commune is required').max(100),
-  address: z.string().trim().min(3, 'Address is required').max(240),
-  stopDesk: z.boolean().optional().default(false),
-});
+const customerInfoSchema = z
+  .object({
+    name: z.string().trim().min(2, 'Customer name is required').max(120),
+    phone: z.string().trim().min(8, 'Valid phone number is required').max(40),
+    wilayaId: z.coerce.number().int().min(1, 'Wilaya is required').max(100),
+    wilaya: z.string().trim().min(1, 'Wilaya name is required').max(80),
+    commune: z.string().trim().min(1, 'Commune is required').max(100),
+    address: z.string().trim().max(240).optional().default(''),
+    stopDesk: z.boolean().optional().default(false),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.stopDesk && (!val.address || val.address.trim().length < 3)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['address'],
+        message: 'Address is required for home delivery',
+      });
+    }
+  });
 
 const createOrderSchema = z.object({
   items: z.array(orderItemSchema).min(1).optional(),
@@ -33,6 +43,7 @@ const createOrderSchema = z.object({
   size: z.string().trim().optional(),
   color: z.string().trim().optional(),
   quantity: z.coerce.number().int().min(1).max(1000).optional(),
+  deliveryFee: z.coerce.number().min(0, 'Delivery fee must be >= 0').optional(),
   customerInfo: customerInfoSchema,
 });
 
@@ -42,6 +53,7 @@ const createOrdersFromItems = async ({
   actorUser,
   source,
   forcedSupplierId = null,
+  deliveryFee = 0,
 }) => {
   const supplierScoped = Boolean(forcedSupplierId);
   const resolved = [];
@@ -50,9 +62,12 @@ const createOrdersFromItems = async ({
   for (const item of rawItems) {
     let product = null;
     if (item.productId && mongoose.Types.ObjectId.isValid(item.productId)) {
-      product = await Product.findById(item.productId);
+      product = await Product.findById(item.productId).populate('supplier', 'username supplierInfo');
     } else if (item.barcode) {
-      product = await Product.findOne({ barcode: item.barcode.trim().toUpperCase() });
+      product = await Product.findOne({ barcode: item.barcode.trim().toUpperCase() }).populate(
+        'supplier',
+        'username supplierInfo'
+      );
     }
 
     if (!product) {
@@ -61,7 +76,8 @@ const createOrdersFromItems = async ({
       throw err;
     }
 
-    if (supplierScoped && product.supplier?.toString() !== forcedSupplierId.toString()) {
+    const prodSupplierId = product.supplier?._id || product.supplier || null;
+    if (supplierScoped && prodSupplierId?.toString() !== forcedSupplierId.toString()) {
       const err = new Error(`Product "${product.name}" does not belong to your account.`);
       err.statusCode = 403;
       throw err;
@@ -72,6 +88,12 @@ const createOrdersFromItems = async ({
 
     resolved.push({
       product,
+      supplierId: prodSupplierId,
+      supplierName:
+        product.supplier?.supplierInfo?.name ||
+        product.supplier?.username ||
+        product.supplierName ||
+        '',
       size: item.size,
       color: item.color,
       quantity: item.quantity,
@@ -81,113 +103,119 @@ const createOrdersFromItems = async ({
   for (const [pid, neededQty] of demandByProduct.entries()) {
     const product = resolved.find((r) => r.product._id.toString() === pid).product;
     if (product.stock < neededQty) {
-      const err = new Error(`Insufficient stock for "${product.name}". Available: ${product.stock}, Requested: ${neededQty}`);
+      const err = new Error(
+        `Insufficient stock for "${product.name}". Available: ${product.stock}, Requested: ${neededQty}`
+      );
       err.statusCode = 400;
       throw err;
     }
   }
 
-  const groups = new Map();
-  for (const entry of resolved) {
-    const key = entry.product.supplier ? entry.product.supplier.toString() : 'platform';
-    if (!groups.has(key)) {
-      groups.set(key, {
-        supplierId: entry.product.supplier || null,
-        entries: [],
-      });
-    }
-    groups.get(key).entries.push(entry);
-  }
+  const itemsPayload = resolved.map((e) => {
+    const unitPrice = e.product.price;
+    const lineTotal = Number((unitPrice * e.quantity).toFixed(2));
+    const commissionAmount = Number(((lineTotal * (e.product.profitPercentage || 0)) / 100).toFixed(2));
+    return {
+      product: e.product._id,
+      supplier: e.supplierId,
+      supplierName: e.supplierName,
+      productName: e.product.name,
+      barcode: e.product.barcode || null,
+      category: e.product.category,
+      size: e.size,
+      color: e.color,
+      quantity: e.quantity,
+      unitPrice,
+      lineTotal,
+      profitPercentage: e.product.profitPercentage || 0,
+      commissionAmount,
+    };
+  });
 
-  const shouldDispatchNow = source === 'admin';
-  const batchId = groups.size > 1 ? `BCH-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}` : null;
-  const createdSales = [];
-
-  for (const group of groups.values()) {
-    const itemsPayload = group.entries.map((e) => {
-      const unitPrice = e.product.price;
-      const lineTotal = Number((unitPrice * e.quantity).toFixed(2));
-      const commissionAmount = Number(((lineTotal * (e.product.profitPercentage || 0)) / 100).toFixed(2));
-      return {
-        product: e.product._id,
-        productName: e.product.name,
-        barcode: e.product.barcode || null,
-        category: e.product.category,
-        size: e.size,
-        color: e.color,
-        quantity: e.quantity,
-        unitPrice,
-        lineTotal,
-        profitPercentage: e.product.profitPercentage || 0,
-        commissionAmount,
-      };
-    });
-
-    const totalAmount = Number(itemsPayload.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2));
-    const commissionAmount = Number(itemsPayload.reduce((acc, i) => acc + i.commissionAmount, 0).toFixed(2));
-    const totalQuantity = itemsPayload.reduce((acc, i) => acc + i.quantity, 0);
-    const avgProfitPct = totalAmount > 0 ? Number(((commissionAmount / totalAmount) * 100).toFixed(2)) : 0;
-    const primary = itemsPayload[0];
-
-    let ecotrackTrackingId = null;
-    let ecotrackStatus = null;
-    let status = 'pending_admin';
-
-    if (shouldDispatchNow) {
-      status = 'awaiting_delivery';
-      if (ecotrackService.isEcotrackConfigured()) {
-        const produitDesc = itemsPayload
-          .map((i) => `${i.productName} (${i.size}/${i.color}) x${i.quantity}`)
-          .join(' + ');
-        const dispatch = await ecotrackService.createOrder({
-          reference: `ZIN-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-          nomClient: customerInfo.name,
-          telephone: customerInfo.phone,
-          adresse: customerInfo.address,
-          commune: customerInfo.commune,
-          codeWilaya: customerInfo.wilayaId,
-          montant: totalAmount,
-          produit: produitDesc.slice(0, 240),
-          quantite: totalQuantity,
-          stopDesk: customerInfo.stopDesk ? 1 : 0,
-        });
-        ecotrackTrackingId = dispatch.tracking;
-        ecotrackStatus = 'prete_a_expedier';
+  const uniqueSupplierIds = [];
+  const seen = new Set();
+  for (const it of itemsPayload) {
+    if (it.supplier) {
+      const sid = it.supplier.toString();
+      if (!seen.has(sid)) {
+        seen.add(sid);
+        uniqueSupplierIds.push(it.supplier);
       }
     }
+  }
 
-    const sale = await Sale.create({
-      batchId,
-      supplier: group.supplierId,
-      source,
-      items: itemsPayload,
-      product: primary.product,
-      productName: itemsPayload.length > 1
+  const totalAmount = Number(itemsPayload.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2));
+  const commissionAmount = Number(itemsPayload.reduce((acc, i) => acc + i.commissionAmount, 0).toFixed(2));
+  const totalQuantity = itemsPayload.reduce((acc, i) => acc + i.quantity, 0);
+  const avgProfitPct = totalAmount > 0 ? Number(((commissionAmount / totalAmount) * 100).toFixed(2)) : 0;
+  const primary = itemsPayload[0];
+
+  const shouldDispatchNow = source === 'admin';
+  const appliedDeliveryFee = shouldDispatchNow ? Math.max(0, Number(deliveryFee) || 0) : 0;
+  const grandTotal = Number((totalAmount + appliedDeliveryFee).toFixed(2));
+
+  let ecotrackTrackingId = null;
+  let ecotrackStatus = null;
+  let status = 'pending_admin';
+
+  if (shouldDispatchNow) {
+    status = 'awaiting_delivery';
+    if (ecotrackService.isEcotrackConfigured()) {
+      const produitDesc = itemsPayload
+        .map((i) => `${i.productName} (${i.size}/${i.color}) x${i.quantity}`)
+        .join(' + ');
+      const dispatch = await ecotrackService.createOrder({
+        reference: `ZIN-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        nomClient: customerInfo.name,
+        telephone: customerInfo.phone,
+        adresse: customerInfo.stopDesk
+          ? customerInfo.address || `Stop Desk - ${customerInfo.commune}`
+          : customerInfo.address,
+        commune: customerInfo.commune,
+        codeWilaya: customerInfo.wilayaId,
+        montant: grandTotal,
+        produit: produitDesc.slice(0, 240),
+        quantite: totalQuantity,
+        stopDesk: customerInfo.stopDesk ? 1 : 0,
+      });
+      ecotrackTrackingId = dispatch.tracking;
+      ecotrackStatus = 'prete_a_expedier';
+    }
+  }
+
+  const sale = await Sale.create({
+    batchId: null,
+    supplier: uniqueSupplierIds.length === 1 ? uniqueSupplierIds[0] : null,
+    suppliers: uniqueSupplierIds,
+    deliveryFee: appliedDeliveryFee,
+    grandTotal,
+    source,
+    items: itemsPayload,
+    product: primary.product,
+    productName:
+      itemsPayload.length > 1
         ? `${primary.productName} +${itemsPayload.length - 1}`
         : primary.productName,
-      category: primary.category,
-      size: primary.size,
-      color: primary.color,
-      quantity: totalQuantity,
-      unitPrice: primary.unitPrice,
-      totalAmount,
-      profitPercentage: avgProfitPct,
-      commissionAmount,
-      status,
-      customerInfo,
-      ecotrackTrackingId,
-      ecotrackStatus,
-      soldBy: actorUser._id,
-    });
-
-    createdSales.push(sale);
-  }
+    category: primary.category,
+    size: primary.size,
+    color: primary.color,
+    quantity: totalQuantity,
+    unitPrice: primary.unitPrice,
+    totalAmount,
+    profitPercentage: avgProfitPct,
+    commissionAmount,
+    status,
+    customerInfo,
+    ecotrackTrackingId,
+    ecotrackStatus,
+    soldBy: actorUser._id,
+  });
 
   for (const [pid, neededQty] of demandByProduct.entries()) {
     await Product.findByIdAndUpdate(pid, { $inc: { stock: -neededQty } });
   }
 
-  return { batchId, sales: createdSales };
+  return { sales: [sale] };
 };
 
 const createSale = async (req, res, next) => {
@@ -201,7 +229,14 @@ const createSale = async (req, res, next) => {
     }
 
     const supplierOnly = isSupplierOnly(req.user);
-    const { items, productId, barcode, size, color, quantity, customerInfo } = parsed.data;
+    const { items, productId, barcode, size, color, quantity, deliveryFee, customerInfo } = parsed.data;
+
+    if (!supplierOnly && (deliveryFee === undefined || deliveryFee === null || Number.isNaN(deliveryFee))) {
+      return res.status(400).json({
+        success: false,
+        message: 'Delivery fee is required.',
+      });
+    }
 
     let normalizedItems = [];
     if (Array.isArray(items) && items.length > 0) {
@@ -212,17 +247,17 @@ const createSale = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'At least one order item is required.' });
     }
 
-    const { batchId, sales } = await createOrdersFromItems({
+    const { sales } = await createOrdersFromItems({
       rawItems: normalizedItems,
       customerInfo,
       actorUser: req.user,
       source: supplierOnly ? 'supplier' : 'admin',
       forcedSupplierId: supplierOnly ? req.user._id : null,
+      deliveryFee: supplierOnly ? 0 : deliveryFee,
     });
 
     res.status(201).json({
       success: true,
-      batchId,
       sales,
       sale: sales[0],
     });
@@ -231,8 +266,20 @@ const createSale = async (req, res, next) => {
   }
 };
 
+const confirmOrderSchema = z.object({
+  deliveryFee: z.coerce.number().min(0, 'Delivery fee is required'),
+});
+
 const confirmOrder = async (req, res, next) => {
   try {
+    const parsed = confirmOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        message: parsed.error.issues.map((i) => i.message).join(', '),
+      });
+    }
+
     const sale = await Sale.findById(req.params.id);
     if (!sale) {
       return res.status(404).json({ success: false, message: 'Order not found.' });
@@ -241,14 +288,20 @@ const confirmOrder = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Only pending orders can be confirmed.' });
     }
 
-    const itemsList = Array.isArray(sale.items) && sale.items.length > 0
-      ? sale.items
-      : [{
-          productName: sale.productName,
-          size: sale.size,
-          color: sale.color,
-          quantity: sale.quantity,
-        }];
+    const fee = Number(parsed.data.deliveryFee) || 0;
+    const grandTotal = Number((sale.totalAmount + fee).toFixed(2));
+
+    const itemsList =
+      Array.isArray(sale.items) && sale.items.length > 0
+        ? sale.items
+        : [
+            {
+              productName: sale.productName,
+              size: sale.size,
+              color: sale.color,
+              quantity: sale.quantity,
+            },
+          ];
 
     if (ecotrackService.isEcotrackConfigured()) {
       const produitDesc = itemsList
@@ -258,10 +311,12 @@ const confirmOrder = async (req, res, next) => {
         reference: `ZIN-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
         nomClient: sale.customerInfo.name,
         telephone: sale.customerInfo.phone,
-        adresse: sale.customerInfo.address,
+        adresse: sale.customerInfo.stopDesk
+          ? sale.customerInfo.address || `Stop Desk - ${sale.customerInfo.commune}`
+          : sale.customerInfo.address,
         commune: sale.customerInfo.commune,
         codeWilaya: sale.customerInfo.wilayaId,
-        montant: sale.totalAmount,
+        montant: grandTotal,
         produit: produitDesc.slice(0, 240),
         quantite: sale.quantity,
         stopDesk: sale.customerInfo.stopDesk ? 1 : 0,
@@ -271,12 +326,25 @@ const confirmOrder = async (req, res, next) => {
       sale.ecotrackLastSyncAt = new Date();
     }
 
+    sale.deliveryFee = fee;
+    sale.grandTotal = grandTotal;
     sale.status = 'awaiting_delivery';
     await sale.save();
 
     res.json({ success: true, sale });
   } catch (err) {
     next(err);
+  }
+};
+
+const adjustOrderStock = async (sale, direction) => {
+  const itemsList =
+    Array.isArray(sale.items) && sale.items.length > 0
+      ? sale.items
+      : [{ product: sale.product, quantity: sale.quantity }];
+
+  for (const item of itemsList) {
+    await Product.findByIdAndUpdate(item.product, { $inc: { stock: direction * item.quantity } });
   }
 };
 
@@ -296,22 +364,37 @@ const syncEcotrackOrders = async (_req, res, next) => {
     }
 
     const trackingIds = activeOrders.map((o) => o.ecotrackTrackingId);
-    const statusMap = await ecotrackService.fetchOrderStatusesByTrackings(trackingIds);
+    const { statusMap, scannedComplete } = await ecotrackService.fetchOrderStatusesByTrackings(trackingIds);
 
     let updatedCount = 0;
     const now = new Date();
 
     for (const order of activeOrders) {
       const remote = statusMap[order.ecotrackTrackingId];
-      if (!remote) continue;
+      if (!remote) {
+        if (scannedComplete) {
+          await adjustOrderStock(order, 1);
+          order.status = 'cancelled';
+          order.ecotrackStatus = 'deleted_in_ecotrack';
+          order.ecotrackLastSyncAt = now;
+          await order.save();
+          updatedCount += 1;
+        }
+        continue;
+      }
 
       let changed = false;
+      const prevStatus = order.status;
+
       if (remote.ecotrackStatus && order.ecotrackStatus !== remote.ecotrackStatus) {
         order.ecotrackStatus = remote.ecotrackStatus;
         changed = true;
       }
 
-      if (remote.localStatus && remote.localStatus !== order.status) {
+      if (remote.localStatus && remote.localStatus !== prevStatus) {
+        if (remote.localStatus === 'cancelled' && prevStatus !== 'cancelled') {
+          await adjustOrderStock(order, 1);
+        }
         order.status = remote.localStatus;
         if (remote.localStatus === 'delivered') {
           order.deliveredAt = remote.livredAt ? new Date(remote.livredAt) : now;
@@ -334,6 +417,47 @@ const syncEcotrackOrders = async (_req, res, next) => {
   }
 };
 
+const scopeSaleForSupplier = (sale, supplierIdStr) => {
+  const hasItems = Array.isArray(sale.items) && sale.items.length > 0;
+  const mine = hasItems
+    ? sale.items.filter((i) => {
+        const sid =
+          i.supplier?._id?.toString() ||
+          i.supplier?.toString() ||
+          sale.supplier?._id?.toString() ||
+          sale.supplier?.toString();
+        return sid === supplierIdStr;
+      })
+    : [];
+
+  if (hasItems && mine.length > 0) {
+    const qty = mine.reduce((acc, i) => acc + i.quantity, 0);
+    const amount = Number(mine.reduce((acc, i) => acc + i.lineTotal, 0).toFixed(2));
+    const primary = mine[0];
+    return {
+      ...sale,
+      items: mine.map(({ profitPercentage, commissionAmount, ...safeItem }) => safeItem),
+      productName: mine.length > 1 ? `${primary.productName} +${mine.length - 1}` : primary.productName,
+      size: primary.size,
+      color: primary.color,
+      quantity: qty,
+      totalAmount: amount,
+      grandTotal: amount,
+      deliveryFee: undefined,
+      profitPercentage: undefined,
+      commissionAmount: undefined,
+    };
+  }
+
+  return {
+    ...sale,
+    deliveryFee: undefined,
+    grandTotal: sale.totalAmount,
+    profitPercentage: undefined,
+    commissionAmount: undefined,
+  };
+};
+
 const listSales = async (req, res, next) => {
   try {
     const supplierOnly = isSupplierOnly(req.user);
@@ -345,42 +469,53 @@ const listSales = async (req, res, next) => {
     const source = (req.query.source || '').toString().trim();
     const q = (req.query.q || '').toString().trim();
 
-    const filter = {};
+    const andFilters = [];
+
     if (supplierOnly) {
-      filter.supplier = req.user._id;
+      andFilters.push({
+        $or: [{ 'items.supplier': req.user._id }, { supplier: req.user._id }],
+      });
     } else if (supplierId && mongoose.Types.ObjectId.isValid(supplierId)) {
-      filter.supplier = new mongoose.Types.ObjectId(supplierId);
+      const sid = new mongoose.Types.ObjectId(supplierId);
+      andFilters.push({
+        $or: [{ 'items.supplier': sid }, { supplier: sid }],
+      });
     }
 
     if (
       status &&
       ['pending_admin', 'awaiting_delivery', 'in_delivery', 'delivered', 'cancelled'].includes(status)
     ) {
-      filter.status = status;
+      andFilters.push({ status });
     }
     if (source && ['admin', 'supplier', 'api'].includes(source)) {
-      filter.source = source;
+      andFilters.push({ source });
     }
     if (category && category !== 'all' && CATEGORY_KEYS.includes(category)) {
-      filter.category = category;
+      andFilters.push({ category });
     }
     if (q) {
-      filter.$or = [
-        { productName: { $regex: q, $options: 'i' } },
-        { 'items.productName': { $regex: q, $options: 'i' } },
-        { 'items.barcode': { $regex: q, $options: 'i' } },
-        { size: { $regex: q, $options: 'i' } },
-        { color: { $regex: q, $options: 'i' } },
-        { 'customerInfo.name': { $regex: q, $options: 'i' } },
-        { 'customerInfo.phone': { $regex: q, $options: 'i' } },
-        { ecotrackTrackingId: { $regex: q, $options: 'i' } },
-        { batchId: { $regex: q, $options: 'i' } },
-      ];
+      andFilters.push({
+        $or: [
+          { productName: { $regex: q, $options: 'i' } },
+          { 'items.productName': { $regex: q, $options: 'i' } },
+          { 'items.barcode': { $regex: q, $options: 'i' } },
+          { size: { $regex: q, $options: 'i' } },
+          { color: { $regex: q, $options: 'i' } },
+          { 'customerInfo.name': { $regex: q, $options: 'i' } },
+          { 'customerInfo.phone': { $regex: q, $options: 'i' } },
+          { ecotrackTrackingId: { $regex: q, $options: 'i' } },
+        ],
+      });
     }
+
+    const filter = andFilters.length > 0 ? { $and: andFilters } : {};
 
     let query = Sale.find(filter)
       .populate('soldBy', 'username')
       .populate('supplier', 'username supplierInfo')
+      .populate('suppliers', 'username supplierInfo')
+      .populate('items.supplier', 'username supplierInfo')
       .populate('product', 'images price profitPercentage barcode')
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
@@ -390,7 +525,11 @@ const listSales = async (req, res, next) => {
       query = query.select('-profitPercentage -commissionAmount -items.profitPercentage -items.commissionAmount');
     }
 
-    const [total, sales] = await Promise.all([Sale.countDocuments(filter), query.lean()]);
+    const [total, rawSales] = await Promise.all([Sale.countDocuments(filter), query.lean()]);
+
+    const sales = supplierOnly
+      ? rawSales.map((s) => scopeSaleForSupplier(s, req.user._id.toString()))
+      : rawSales;
 
     res.json({
       success: true,
@@ -495,16 +634,6 @@ const updateSaleStatusSchema = z.object({
   status: z.enum(['pending_admin', 'awaiting_delivery', 'in_delivery', 'delivered', 'cancelled']),
 });
 
-const adjustOrderStock = async (sale, direction) => {
-  const itemsList = Array.isArray(sale.items) && sale.items.length > 0
-    ? sale.items
-    : [{ product: sale.product, quantity: sale.quantity }];
-
-  for (const item of itemsList) {
-    await Product.findByIdAndUpdate(item.product, { $inc: { stock: direction * item.quantity } });
-  }
-};
-
 const updateSaleStatus = async (req, res, next) => {
   try {
     const parsed = updateSaleStatusSchema.safeParse(req.body);
@@ -544,6 +673,29 @@ const updateSaleStatus = async (req, res, next) => {
   }
 };
 
+const deleteOrder = async (req, res, next) => {
+  try {
+    const sale = await Sale.findById(req.params.id);
+    if (!sale) {
+      return res.status(404).json({ success: false, message: 'Order not found.' });
+    }
+
+    if (sale.status !== 'cancelled') {
+      await adjustOrderStock(sale, 1);
+    }
+
+    if (sale.ecotrackTrackingId) {
+      await ecotrackService.deleteOrder(sale.ecotrackTrackingId);
+    }
+
+    await Sale.findByIdAndDelete(req.params.id);
+
+    res.json({ success: true, message: 'Order deleted.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
 const listEcotrackWilayas = async (_req, res, next) => {
   try {
     if (!ecotrackService.isEcotrackConfigured()) {
@@ -578,6 +730,8 @@ module.exports = {
   listSales,
   getProductSalesBreakdown,
   updateSaleStatus,
+  deleteOrder,
+  scopeSaleForSupplier,
   listEcotrackWilayas,
   listEcotrackCommunes,
 };

@@ -28,12 +28,16 @@ const getOverview = async (_req, res, next) => {
       ]),
       Sale.aggregate([
         { $match: { status: { $ne: 'cancelled' } } },
+        { $unwind: { path: '$items', preserveNullAndEmptyArrays: true } },
         {
           $group: {
-            _id: { category: '$category', status: '$status' },
-            units: { $sum: '$quantity' },
-            revenue: { $sum: '$totalAmount' },
-            profit: { $sum: '$commissionAmount' },
+            _id: {
+              category: { $ifNull: ['$items.category', '$category'] },
+              status: '$status',
+            },
+            units: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
+            revenue: { $sum: { $ifNull: ['$items.lineTotal', '$totalAmount'] } },
+            profit: { $sum: { $ifNull: ['$items.commissionAmount', '$commissionAmount'] } },
           },
         },
       ]),
@@ -49,26 +53,53 @@ const getOverview = async (_req, res, next) => {
       ]),
       Sale.aggregate([
         { $match: { status: { $ne: 'cancelled' } } },
+        { $unwind: { path: '$items', preserveNullAndEmptyArrays: true } },
         {
           $group: {
-            _id: '$product',
-            productName: { $first: '$productName' },
-            category: { $first: '$category' },
-            totalUnits: { $sum: '$quantity' },
+            _id: { $ifNull: ['$items.product', '$product'] },
+            productName: { $first: { $ifNull: ['$items.productName', '$productName'] } },
+            category: { $first: { $ifNull: ['$items.category', '$category'] } },
+            totalUnits: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
             deliveredUnits: {
-              $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, '$quantity', 0] },
+              $sum: {
+                $cond: [{ $eq: ['$status', 'delivered'] }, { $ifNull: ['$items.quantity', '$quantity'] }, 0],
+              },
             },
             inDeliveryUnits: {
-              $sum: { $cond: [{ $eq: ['$status', 'in_delivery'] }, '$quantity', 0] },
+              $sum: {
+                $cond: [
+                  { $in: ['$status', ['awaiting_delivery', 'in_delivery']] },
+                  { $ifNull: ['$items.quantity', '$quantity'] },
+                  0,
+                ],
+              },
             },
             realizedProfit: {
-              $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, '$commissionAmount', 0] },
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'delivered'] },
+                  { $ifNull: ['$items.commissionAmount', '$commissionAmount'] },
+                  0,
+                ],
+              },
             },
             inDeliveryProfit: {
-              $sum: { $cond: [{ $eq: ['$status', 'in_delivery'] }, '$commissionAmount', 0] },
+              $sum: {
+                $cond: [
+                  { $in: ['$status', ['awaiting_delivery', 'in_delivery']] },
+                  { $ifNull: ['$items.commissionAmount', '$commissionAmount'] },
+                  0,
+                ],
+              },
             },
             realizedRevenue: {
-              $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, '$totalAmount', 0] },
+              $sum: {
+                $cond: [
+                  { $eq: ['$status', 'delivered'] },
+                  { $ifNull: ['$items.lineTotal', '$totalAmount'] },
+                  0,
+                ],
+              },
             },
           },
         },
@@ -147,7 +178,7 @@ const getOverview = async (_req, res, next) => {
         catMap[key].deliveredUnits += s.units;
         catMap[key].realizedRevenue += s.revenue;
         catMap[key].realizedProfit += s.profit;
-      } else if (s._id.status === 'in_delivery') {
+      } else if (s._id.status === 'in_delivery' || s._id.status === 'awaiting_delivery') {
         catMap[key].inDeliveryUnits += s.units;
         catMap[key].inDeliveryRevenue += s.revenue;
         catMap[key].inDeliveryProfit += s.profit;
@@ -185,12 +216,16 @@ const getProductFinancials = async (_req, res, next) => {
       Product.find().sort({ createdAt: -1 }).lean(),
       Sale.aggregate([
         { $match: { status: { $ne: 'cancelled' } } },
+        { $unwind: { path: '$items', preserveNullAndEmptyArrays: true } },
         {
           $group: {
-            _id: { product: '$product', status: '$status' },
-            units: { $sum: '$quantity' },
-            revenue: { $sum: '$totalAmount' },
-            profit: { $sum: '$commissionAmount' },
+            _id: {
+              product: { $ifNull: ['$items.product', '$product'] },
+              status: '$status',
+            },
+            units: { $sum: { $ifNull: ['$items.quantity', '$quantity'] } },
+            revenue: { $sum: { $ifNull: ['$items.lineTotal', '$totalAmount'] } },
+            profit: { $sum: { $ifNull: ['$items.commissionAmount', '$commissionAmount'] } },
           },
         },
       ]),
@@ -213,7 +248,7 @@ const getProductFinancials = async (_req, res, next) => {
         salesMap[pid].deliveredUnits += row.units;
         salesMap[pid].realizedRevenue += row.revenue;
         salesMap[pid].realizedProfit += row.profit;
-      } else if (row._id.status === 'in_delivery') {
+      } else if (row._id.status === 'in_delivery' || row._id.status === 'awaiting_delivery') {
         salesMap[pid].inDeliveryUnits += row.units;
         salesMap[pid].inDeliveryRevenue += row.revenue;
         salesMap[pid].inDeliveryProfit += row.profit;
